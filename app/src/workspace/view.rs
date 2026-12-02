@@ -2696,7 +2696,7 @@ impl Workspace {
                 me.shown_staging_banner_count += 1;
                 me.toast_stack.update(ctx, |toast_stack, ctx| {
                     let toast = DismissibleToast::error(
-                        "Staging API call failed. Did your IP address change?".to_string(),
+                        "Staging API call failed. Do you have IAP disabled? Go to Settings → Account to enable.".to_string(),
                     )
                     .with_object_id("staging_access_blocked_toast".to_string());
                     toast_stack.add_ephemeral_toast(toast, ctx);
@@ -23986,6 +23986,9 @@ impl Workspace {
         match ai_settings.default_prompt_submission_mode {
             crate::settings::PromptSubmissionMode::Interrupt => {
                 context.set.insert(flags::PROMPT_SUBMISSION_INTERRUPT);
+            }
+            crate::settings::PromptSubmissionMode::Steer => {
+                context.set.insert(flags::PROMPT_SUBMISSION_STEER);
             }
             crate::settings::PromptSubmissionMode::Queue => {
                 context.set.insert(flags::PROMPT_SUBMISSION_QUEUE);
