@@ -106,7 +106,7 @@ mod config_file;
 pub(crate) mod driver;
 mod environment;
 pub(crate) mod environment_snapshot;
-mod execution_config;
+pub(crate) mod execution_config;
 mod federate;
 mod harness_support;
 #[cfg(not(target_family = "wasm"))]
@@ -760,6 +760,7 @@ fn build_execution_task_and_options(
                 execution_id.to_owned(),
                 working_dir.clone(),
                 supports_deferred_repositories,
+                &hooks.sources,
             )?;
             workspace.factory_skill_dirs = Some(factory_skill_dirs);
             workspace.definition_skill_dirs = Some(definition_skill_dirs);
@@ -1326,6 +1327,25 @@ impl AgentDriverRunner {
     }
 
     async fn bootstrap_git_credentials_for_task<E: Entity>(
+        foreground: &ModelSpawner<E>,
+        task_id_str: &str,
+        configure_git_credentials_with_github: bool,
+        use_factory_repositories: bool,
+        github_credential_mode: GitHubCredentialMode,
+    ) -> Result<(), AgentDriverError> {
+        Self::bootstrap_task_git_authentication(
+            foreground,
+            task_id_str,
+            configure_git_credentials_with_github,
+            use_factory_repositories,
+            github_credential_mode,
+        )
+        .await?;
+        driver::git_credentials::ensure_default_git_identity();
+        Ok(())
+    }
+
+    async fn bootstrap_task_git_authentication<E: Entity>(
         foreground: &ModelSpawner<E>,
         task_id_str: &str,
         configure_git_credentials_with_github: bool,

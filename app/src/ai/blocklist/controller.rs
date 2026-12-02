@@ -900,7 +900,8 @@ impl BlocklistAIController {
         // first prompt as the server resolved it, when the driver fetched it for them. The copy
         // is only made when a hook could fire, so the inactive path adds nothing beyond the
         // check.
-        let prompt_text = hooks::HookRuntime::is_active(ctx)
+        let prompt_text = hooks::HookRuntime::active_snapshot(ctx)
+            .is_some()
             .then(|| match &input_query.input_query {
                 InputQueryType::UserSubmittedQueryFromInput { .. } => Some(query.clone()),
                 InputQueryType::AIInputType {
@@ -3675,8 +3676,17 @@ impl BlocklistAIController {
                         && (conversation.exchange_count() == 0
                             || matches!(
                                 conversation.status(),
-                                ConversationStatus::Success | ConversationStatus::WaitingForEvents
+                                ConversationStatus::Success
+                                    | ConversationStatus::Blocked { .. }
+                                    | ConversationStatus::WaitingForEvents
                             )
+                            || (conversation
+                                .task_sync_mode()
+                                .suppresses_task_lifecycle_updates()
+                                && matches!(
+                                    conversation.status(),
+                                    ConversationStatus::Error | ConversationStatus::Cancelled
+                                ))
                             // The status is held in progress so the conversation never looks
                             // finished between a stop hook and the follow-up it asked for.
                             || hooks::turn::is_awaiting_follow_up(conversation_id, ctx))
