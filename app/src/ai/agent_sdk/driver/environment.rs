@@ -30,6 +30,7 @@ use super::environment_checkout_protocol::{
     CloneFailureIdentityDiagnostics, ResolvedHeads, parse_resolved_head_sha,
     sanitize_git_author_name, sanitize_git_credential_username,
 };
+use super::environment_preparation::{PreparationPolicy, PreparationRepository};
 use super::terminal::TerminalDriver;
 use super::{AgentDriverError, Harness, failure_output, git_credentials};
 use crate::ai::agent_sdk::environment_snapshot::{
@@ -44,9 +45,13 @@ use crate::terminal::shell::ShellType;
 
 const CODEBASE_INDEX_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 const CLONE_FAILURE_OUTPUT_TRUNCATION_MARKER: &str = "\n… clone output truncated …\n";
+const CLONE_RETRY_DELAY: Duration = Duration::from_secs(3);
 const SETUP_COMMAND_OUTPUT_TRUNCATION_MARKER: &str = "\n… setup command output truncated …\n";
 const SETUP_COMMAND_TIMEOUT: Duration = Duration::from_mins(30);
 const SETUP_COMMAND_CWD_RESET_TIMEOUT: Duration = Duration::from_secs(30);
+const CHECKOUT_HELPER_TIMEOUT: Duration = Duration::from_mins(30);
+/// Skill sources are optional, so a run waits much less for them.
+const SKILL_SOURCE_CHECKOUT_TIMEOUT: Duration = Duration::from_mins(5);
 
 #[derive(Clone, Copy, Debug)]
 pub enum SetupCommandPhase {
@@ -128,6 +133,8 @@ pub enum PrepareEnvironmentError {
     UnsupportedRepositoryForge { repo_name: String },
     #[error("Environment checkout helper failed: {reason}")]
     CheckoutHelper { reason: &'static str },
+    #[error("Environment checkout helper timed out after {timeout_seconds}s")]
+    CheckoutHelperTimedOut { timeout_seconds: u64 },
     #[error("Terminal driver error while preparing environment: {source}")]
     TerminalDriver { source: AgentDriverError },
 }
@@ -237,25 +244,135 @@ fn environment_snapshot(
     }
 }
 
-/// Workspace inputs used to prepare a run's repositories, commands, and skills.
-#[derive(Default)]
+/// Holds shared workspace inputs for normal run setup and standby preparation.
+#[derive(Clone, Default)]
 pub(crate) struct WorkspaceConfiguration {
     pub source_repos: Vec<SourceRepo>,
-    pub deferred_repos: Vec<SourceRepo>,
+    pub deferred_repos: Vec<ResolvedRepository>,
     pub setup_commands: Vec<String>,
+    /// Overrides `WARP_SKILL_DIRS` when present, including an empty list.
     pub factory_skill_dirs: Option<Vec<PathBuf>>,
+    /// The server-provided Factory definition folders within `factory_skill_dirs`, before
+    /// configured-skill folders are merged in. Only these are scanned for skill reference files.
+    pub definition_skill_dirs: Option<Vec<PathBuf>>,
+    /// The commit a Factory branch run checks its run-scoped definition clone out at. `None` keeps
+    /// the clone on the definition repository's default branch.
+    pub factory_definition_sha: Option<String>,
+    /// Retains an explicitly selected environment even when it has no repositories or commands.
     pub has_environment: bool,
+    pub(super) preparation_policy: Option<PreparationPolicy>,
+    resolved_repos: Vec<ResolvedRepository>,
     clone_requests: Vec<RepositoryCloneRequest>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ResolvedRepository {
     pub source: SourceRepo,
     pub checkout: Option<RepositoryHeadRef>,
     pub clone_from: Option<SourceRepo>,
     pub preserve_origin: bool,
+    pub expected_sha: Option<String>,
 }
+
 impl WorkspaceConfiguration {
+    pub(crate) fn bind_execution(
+        &mut self,
+        task_id: String,
+        execution_id: String,
+        working_dir: PathBuf,
+        supports_deferred_repositories: bool,
+        hooks: &[super::hooks::ConfiguredHookSource],
+    ) -> anyhow::Result<()> {
+        let records = |repos: &[ResolvedRepository]| -> anyhow::Result<Vec<PreparationRepository>> {
+            repos
+                .iter()
+                .map(|repo| {
+                    let clones = resolved_repository_clone_requests(std::slice::from_ref(repo))?;
+                    let batch = checkout_requests_batch(&clones, &working_dir)?;
+                    let mut request = batch
+                        .repositories
+                        .into_iter()
+                        .next()
+                        .ok_or(PrepareEnvironmentError::InvalidRuntimeState)?;
+                    request.remove_origin = clones[0].remove_origin;
+                    Ok(PreparationRepository {
+                        source: RepositoryIdentity {
+                            code_forge: repository_forge_for_repo(&repo.source)
+                                .ok_or(PrepareEnvironmentError::InvalidRuntimeState)?,
+                            repo_owner: repo.source.owner.clone(),
+                            repo_name: repo.source.repo.clone(),
+                        },
+                        request,
+                    })
+                })
+                .collect()
+        };
+        let eager = records(&self.resolved_repos)?;
+        let deferred = records(&self.deferred_repos)?;
+        let eager_identities = eager
+            .iter()
+            .map(|record| record.source.identity())
+            .collect::<HashSet<_>>();
+        let deferred_identities = deferred
+            .iter()
+            .map(|record| record.source.identity())
+            .collect::<HashSet<_>>();
+        let mut deferred_hooks = Vec::new();
+        for source in hooks {
+            if !source.allow_deferred {
+                continue;
+            }
+            if let super::hooks::ConfiguredHookLocation::Repository { repo, path } =
+                &source.location
+            {
+                let Some(code_forge) = repository_forge_for_repo(repo) else {
+                    continue;
+                };
+                let identity = RepositoryIdentity {
+                    code_forge,
+                    repo_owner: repo.owner.clone(),
+                    repo_name: repo.repo.clone(),
+                };
+                if !eager_identities.contains(&identity.identity())
+                    && deferred_identities.contains(&identity.identity())
+                {
+                    deferred_hooks.push(super::environment_preparation::DeferredHookSpec {
+                        repo: identity,
+                        path: path.clone(),
+                        format: source.format,
+                        strict: source.policy.strict,
+                    });
+                }
+            }
+        }
+        let policy = PreparationPolicy {
+            task_id,
+            execution_id,
+            working_dir: working_dir.clone(),
+            supports_deferred_repositories,
+            eager,
+            deferred,
+            deferred_hooks,
+        };
+        policy.validate()?;
+        self.preparation_policy = Some(policy);
+        Ok(())
+    }
+
+    /// Compares only the checkouts and commands that standby preparation runs, because a run checks
+    /// out its deferred repositories itself.
+    pub(super) fn same_preparation(&self, other: &Self) -> bool {
+        self.source_repos == other.source_repos
+            && self.setup_commands == other.setup_commands
+            && self.clone_requests == other.clone_requests
+            && self.factory_definition_sha == other.factory_definition_sha
+    }
+
+    /// Reports whether the workspace requires setup before harness startup.
+    pub fn needs_preparation(&self) -> bool {
+        self.has_environment || !self.source_repos.is_empty() || !self.setup_commands.is_empty()
+    }
+    /// Builds a workspace from a locally resolved environment and CLI repository overrides.
     pub fn from_legacy(
         environment: Option<&AmbientAgentEnvironment>,
         additional_source_repos: Vec<SourceRepo>,
@@ -278,14 +395,19 @@ impl WorkspaceConfiguration {
             deferred_repos: Vec::new(),
             setup_commands,
             factory_skill_dirs: None,
+            definition_skill_dirs: None,
+            factory_definition_sha: None,
             has_environment: environment.is_some(),
             clone_requests,
+            preparation_policy: None,
+            resolved_repos: Vec::new(),
         })
     }
 
+    /// Builds a workspace from server-selected checkouts without resolving an environment locally.
     pub fn from_resolved(
         repositories: Vec<ResolvedRepository>,
-        deferred_repos: Vec<SourceRepo>,
+        deferred_repos: Vec<ResolvedRepository>,
         setup_commands: Vec<String>,
     ) -> Result<Self, PrepareEnvironmentError> {
         let clone_requests = resolved_repository_clone_requests(&repositories)?;
@@ -297,8 +419,12 @@ impl WorkspaceConfiguration {
             deferred_repos,
             setup_commands,
             factory_skill_dirs: None,
+            definition_skill_dirs: None,
+            factory_definition_sha: None,
             has_environment: false,
             clone_requests,
+            preparation_policy: None,
+            resolved_repos: repositories,
         })
     }
 }
@@ -380,11 +506,15 @@ pub(crate) fn prepare_environment(
     async move {
         let WorkspaceConfiguration {
             source_repos,
-            deferred_repos: _,
             setup_commands,
             factory_skill_dirs: _,
+            definition_skill_dirs: _,
+            factory_definition_sha: _,
             clone_requests,
             has_environment: _,
+            deferred_repos: _,
+            preparation_policy: _,
+            resolved_repos: _,
         } = workspace;
         // Only index the codebase for the Oz harness; third-party harnesses (e.g. Claude)
         // have their own methods for navigating a codebase.
@@ -457,136 +587,22 @@ pub(crate) fn merge_repos_deduped(
     Ok(merged)
 }
 
-/// Builds the inventory for a run with deferred Factory repositories.
-pub(crate) fn build_deferred_repos_instruction(
-    working_dir: &Path,
-    eager_repos: &[SourceRepo],
-    deferred_repos: &[SourceRepo],
-    executable: &Path,
-    shell_type: ShellType,
-) -> Result<Option<String>, PrepareEnvironmentError> {
-    if deferred_repos.is_empty() {
-        return Ok(None);
-    }
-
-    let mut sorted_deferred = deferred_repos.to_vec();
-    sorted_deferred.sort_by(|a, b| {
-        a.code_forge
-            .unwrap_or_default()
-            .to_string()
-            .cmp(&b.code_forge.unwrap_or_default().to_string())
-            .then_with(|| a.owner.to_lowercase().cmp(&b.owner.to_lowercase()))
-            .then_with(|| a.repo.to_lowercase().cmp(&b.repo.to_lowercase()))
-    });
-
-    let entries = sorted_deferred
-        .iter()
-        .map(|repo| {
-            let forge = repo.code_forge.unwrap_or_default();
-            let clone_url = repo.https_clone_url();
-            let identity = format!("{forge} {}/{}", repo.owner, repo.repo);
-            let code_forge = repository_forge_for_repo(repo).ok_or_else(|| {
-                PrepareEnvironmentError::UnsupportedRepositoryForge {
-                    repo_name: format!("{}/{}", repo.owner, repo.repo),
-                }
-            })?;
-            let request = serde_json::to_string(&CheckoutRequest {
-                source: RepositoryIdentity {
-                    code_forge,
-                    repo_owner: repo.owner.clone(),
-                    repo_name: repo.repo.clone(),
-                },
-                checkout_name: repo.repo.clone(),
-                head: None,
-                fetch_branch_only: false,
-            })
-            .map_err(|_| PrepareEnvironmentError::CheckoutHelper {
-                reason: "could not serialize deferred checkout request",
-            })?;
-            let target = if let Some(conflicting) =
-                target_name_conflict(repo, eager_repos, &sorted_deferred)
-            {
-                format!(
-                    "- {identity} — {clone_url}; target '{}' conflicts with {conflicting}; set checkout_name to an unused single directory name under the workspace root",
-                    repo.repo
-                )
-            } else {
-                let target = deferred_repo_target(working_dir, &repo.repo);
-                format!("- {identity} — {clone_url}; preferred target: {target}")
-            };
-            Ok(format!("{target}; checkout request: {request}"))
-        })
-        .collect::<Result<Vec<_>, PrepareEnvironmentError>>()?;
-    let command = build_checkout_helper_command(
-        executable,
-        Path::new("<requests-file>"),
-        Path::new("<report-file>"),
-        false,
-        shell_type,
-    );
-    let runtime = serde_json::json!({
-        "working_dir": working_dir.to_string_lossy(),
-        "command_template": format!("{command} --fail-if-target-exists"),
-    });
-
-    Ok(Some(format!(
-        "Deferred Factory repositories (not yet cloned):\nCheckout runtime: {runtime}\n{}\n\
-         When needed, read the built-in factory-deferred-repositories skill before cloning.",
-        entries.join("\n\n")
-    )))
-}
-
-/// Uses POSIX separators because the target belongs to the agent's shell, not the host OS.
-fn deferred_repo_target(working_dir: &Path, repo_name: &str) -> String {
-    format!(
-        "{}/{repo_name}",
-        working_dir.to_string_lossy().trim_end_matches('/')
-    )
-}
-
-/// Names other repository identities sharing the same checkout directory.
-fn target_name_conflict(
-    repo: &SourceRepo,
-    eager_repos: &[SourceRepo],
-    deferred_repos: &[SourceRepo],
-) -> Option<String> {
-    let conflicting: Vec<String> = eager_repos
-        .iter()
-        .chain(deferred_repos.iter())
-        .filter(|other| {
-            other.repo == repo.repo
-                && (other.owner != repo.owner || other.code_forge != repo.code_forge)
-        })
-        .map(|other| {
-            format!(
-                "{} {}/{}",
-                other.code_forge.unwrap_or_default(),
-                other.owner,
-                other.repo
-            )
-        })
-        .collect();
-    if conflicting.is_empty() {
-        None
-    } else {
-        Some(conflicting.join(", "))
-    }
-}
-
 /// Environment variable carrying the authenticated remote URL of a Factory's
 /// definition repository. Dispatch attaches it only to runs that execute as a
 /// Factory agent whose Factory definition lives in a Warp-managed repository.
-const FACTORY_REPO_CLONE_URL_ENV_VAR: &str = "WARP_FACTORY_REPO_CLONE_URL";
+pub(crate) const FACTORY_REPO_CLONE_URL_ENV_VAR: &str = "WARP_FACTORY_REPO_CLONE_URL";
 
 /// Environment variable carrying the directory, relative to the working
 /// directory, that the Factory definition repository is cloned into.
-const FACTORY_REPO_DIR_ENV_VAR: &str = "WARP_FACTORY_REPO_DIR";
+pub(crate) const FACTORY_REPO_DIR_ENV_VAR: &str = "WARP_FACTORY_REPO_DIR";
 
 /// Prepends the setup command that clones a Factory's definition repository
 /// when the dispatch attached the clone variables to this run, so the checkout
-/// exists before user-declared setup commands run.
+/// exists before user-declared setup commands run. `checkout_sha` additionally
+/// moves the clone to that commit.
 pub(super) fn prepend_factory_definition_clone(
     setup_commands: &mut Vec<String>,
+    checkout_sha: Option<&str>,
     shell_type: Option<ShellType>,
 ) {
     let clone_url = std::env::var(FACTORY_REPO_CLONE_URL_ENV_VAR).unwrap_or_default();
@@ -594,14 +610,18 @@ pub(super) fn prepend_factory_definition_clone(
     prepend_factory_definition_clone_for_values(
         &clone_url,
         &clone_dir,
+        checkout_sha,
         shell_type.unwrap_or(ShellType::Bash),
         setup_commands,
     );
 }
 
-fn prepend_factory_definition_clone_for_values(
+/// Adds the Factory clone command, and a checkout of `checkout_sha` directly after it, from
+/// supplied variables without reading process state.
+pub(crate) fn prepend_factory_definition_clone_for_values(
     clone_url: &str,
     clone_dir: &str,
+    checkout_sha: Option<&str>,
     shell_type: ShellType,
     setup_commands: &mut Vec<String>,
 ) {
@@ -610,32 +630,52 @@ fn prepend_factory_definition_clone_for_values(
     }
     // Environments provisioned before run-scoped cloning still persist their
     // own copy of the clone command; leave that copy in charge rather than
-    // attempting the checkout twice.
-    if setup_commands
+    // cloning twice.
+    let checkout_position = match setup_commands
         .iter()
-        .any(|command| command.contains(FACTORY_REPO_CLONE_URL_ENV_VAR))
+        .position(|command| command.contains(FACTORY_REPO_CLONE_URL_ENV_VAR))
     {
-        return;
+        Some(persisted_clone) => persisted_clone + 1,
+        None => {
+            // The command expands the variables in the session shell instead of
+            // inlining their values so the credential-bearing URL never appears in
+            // command text. There is deliberately no existence guard: a bare clone
+            // into an already-present target directory fails, which is treated as a
+            // fatal setup-command error upstream.
+            setup_commands.insert(0, factory_definition_clone_command(shell_type));
+            1
+        }
+    };
+    if let Some(sha) = checkout_sha {
+        setup_commands.insert(
+            checkout_position,
+            factory_definition_checkout_command(shell_type, sha),
+        );
     }
-    // The command expands the variables in the session shell instead of
-    // inlining their values so the credential-bearing URL never appears in
-    // command text. There is deliberately no existence guard: a bare clone
-    // into an already-present target directory fails, which is treated as a
-    // fatal setup-command error upstream.
-    setup_commands.insert(0, factory_definition_clone_command(shell_type));
+}
+
+fn shell_env_var_reference(shell_type: ShellType, name: &str) -> String {
+    // PowerShell reads environment variables through the `env:` drive; a bare `$NAME` there is
+    // an unset PowerShell variable that expands to an empty string.
+    match shell_type {
+        ShellType::PowerShell => format!("$env:{name}"),
+        ShellType::Zsh | ShellType::Bash | ShellType::Fish => format!("${name}"),
+    }
 }
 
 fn factory_definition_clone_command(shell_type: ShellType) -> String {
-    // PowerShell reads environment variables through the `env:` drive; a bare `$NAME` there is
-    // an unset PowerShell variable that expands to an empty string.
-    let env_var_reference = |name: &str| match shell_type {
-        ShellType::PowerShell => format!("$env:{name}"),
-        ShellType::Zsh | ShellType::Bash | ShellType::Fish => format!("${name}"),
-    };
     format!(
         "git clone \"{}\" \"{}\"",
-        env_var_reference(FACTORY_REPO_CLONE_URL_ENV_VAR),
-        env_var_reference(FACTORY_REPO_DIR_ENV_VAR)
+        shell_env_var_reference(shell_type, FACTORY_REPO_CLONE_URL_ENV_VAR),
+        shell_env_var_reference(shell_type, FACTORY_REPO_DIR_ENV_VAR)
+    )
+}
+
+/// A missing commit fails setup rather than leaving the run on the default branch's definition.
+fn factory_definition_checkout_command(shell_type: ShellType, sha: &str) -> String {
+    format!(
+        "git -C \"{}\" -c advice.detachedHead=false checkout --quiet --detach {sha}",
+        shell_env_var_reference(shell_type, FACTORY_REPO_DIR_ENV_VAR)
     )
 }
 
@@ -678,7 +718,8 @@ async fn prepare_environment_impl(
     } else {
         setup_events
             .record_result(SetupStep::EnvironmentRepoClone, async {
-                clone_checkout_requests(&repository_clone_requests, working_dir, spawner).await
+                clone_checkout_requests(&repository_clone_requests, working_dir, spawner, true)
+                    .await
             })
             .await?
     };
@@ -955,13 +996,14 @@ fn preparation_override_for_repo<'a>(
         .find(|preparation_override| preparation_override_matches_repo(preparation_override, repo))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RepositoryCloneRequest {
     pub(super) remote: SourceRepo,
     pub(super) checkout_name: String,
     pub(super) checkout: Option<RepositoryHeadRef>,
     pub(super) remove_origin: bool,
     pub(super) fetch_branch_only: bool,
+    pub(super) expected_sha: Option<String>,
 }
 
 fn repository_clone_requests(
@@ -1001,6 +1043,7 @@ fn repository_clone_requests(
                     preparation_override.clone_from.is_some()
                         && matches!(preparation_override.head, RepositoryHeadRef::Branch(_))
                 }),
+                expected_sha: None,
             })
         })
         .collect()
@@ -1033,6 +1076,7 @@ fn resolved_repository_clone_requests(
                 remove_origin: !repo.preserve_origin,
                 fetch_branch_only: repo.clone_from.is_some()
                     && matches!(repo.checkout, Some(RepositoryHeadRef::Branch(_))),
+                expected_sha: repo.expected_sha.clone(),
             })
         })
         .collect()
@@ -1063,9 +1107,12 @@ async fn remove_repository_origins_from_repos(
         .cloned()
         .collect::<Vec<_>>();
     let batch = checkout_requests_batch(&selected, working_dir)?;
-    let result = execute_checkout_helper(&batch, true, spawner)
+    let result = execute_checkout_helper(&batch, true, false, spawner)
         .await
-        .map_err(|_| PrepareEnvironmentError::RemoveRepositoryOrigins)?;
+        .map_err(|error| match error {
+            error @ PrepareEnvironmentError::CheckoutHelperTimedOut { .. } => error,
+            _ => PrepareEnvironmentError::RemoveRepositoryOrigins,
+        })?;
     if result.command_result.exit_code == 0.into() {
         Ok(())
     } else {
@@ -1084,6 +1131,7 @@ pub(super) async fn clone_repos(
         &repository_clone_requests(repos, &[], false)?,
         working_dir,
         spawner,
+        false,
     )
     .await
     .map(|_| ())
@@ -1095,6 +1143,7 @@ fn build_checkout_helper_command(
     requests_file: &Path,
     report_file: &Path,
     remove_origins_only: bool,
+    legacy_preparation: bool,
     shell_type: ShellType,
 ) -> String {
     let quote = |path: &Path| {
@@ -1103,18 +1152,26 @@ fn build_checkout_helper_command(
             shell_escape_single_quotes(&path.to_string_lossy(), shell_type)
         )
     };
-    let prefix = if shell_type == ShellType::PowerShell {
-        "& "
+    // The release Windows CLI is a GUI-subsystem binary, and PowerShell only waits for one when
+    // its output is consumed by the pipeline. Without the trailing `| Out-Host` the block ends as
+    // soon as the helper is spawned and the driver reads the report file before it is written.
+    let (prefix, suffix) = if shell_type == ShellType::PowerShell {
+        ("& ", " | Out-Host")
     } else {
-        ""
+        ("", "")
     };
     let operation = if remove_origins_only {
         " --remove-origins-only"
     } else {
         ""
     };
+    let preparation = if legacy_preparation {
+        " --legacy-preparation"
+    } else {
+        ""
+    };
     format!(
-        "{prefix}{} environment-checkout --requests-file {} --report-file {}{operation}",
+        "{prefix}{} environment-checkout --requests-file {} --report-file {}{operation}{preparation}{suffix}",
         quote(executable),
         quote(requests_file),
         quote(report_file)
@@ -1226,6 +1283,8 @@ fn checkout_requests_batch(
                     checkout_name: request.checkout_name.clone(),
                     head: request.checkout.clone(),
                     fetch_branch_only: request.fetch_branch_only,
+                    expected_sha: request.expected_sha.clone(),
+                    remove_origin: false,
                 })
             })
             .collect::<Result<Vec<_>, PrepareEnvironmentError>>()?,
@@ -1243,6 +1302,18 @@ struct CheckoutHelperResult {
     report: Option<CheckoutReport>,
 }
 
+async fn await_checkout_helper<T>(
+    operation: impl Future<Output = Result<T, PrepareEnvironmentError>>,
+    deadline: impl Future,
+) -> Result<T, PrepareEnvironmentError> {
+    match select(Box::pin(operation), Box::pin(deadline)).await {
+        Either::Left((result, _)) => result,
+        Either::Right((_, _)) => Err(PrepareEnvironmentError::CheckoutHelperTimedOut {
+            timeout_seconds: CHECKOUT_HELPER_TIMEOUT.as_secs(),
+        }),
+    }
+}
+
 #[tracing::instrument(skip_all, err, fields(
     tags.cloud_agent = true,
     remove_origins_only = remove_origins_only,
@@ -1250,6 +1321,7 @@ struct CheckoutHelperResult {
 async fn execute_checkout_helper(
     batch: &CheckoutBatch,
     remove_origins_only: bool,
+    legacy_preparation: bool,
     spawner: &ModelSpawner<TerminalDriver>,
 ) -> Result<CheckoutHelperResult, PrepareEnvironmentError> {
     #[cfg(unix)]
@@ -1283,9 +1355,14 @@ async fn execute_checkout_helper(
         &requests_file,
         &report_file,
         remove_origins_only,
+        legacy_preparation,
         active_shell_type(spawner).await,
     );
-    let result = execute_command(command, spawner).await;
+    let result = await_checkout_helper(
+        execute_command(command, spawner),
+        Timer::after(CHECKOUT_HELPER_TIMEOUT),
+    )
+    .await;
     let _ = std::fs::remove_file(&requests_file);
     let command_result = result?;
     let report = read_checkout_report(&report_file, batch.repositories.len());
@@ -1298,11 +1375,184 @@ async fn execute_checkout_helper(
     })
 }
 
+async fn checkout_with_clone_retry<Execute, Execution>(
+    batch: &CheckoutBatch,
+    mut execute: Execute,
+    delay: impl Future<Output = ()>,
+) -> Result<CheckoutHelperResult, PrepareEnvironmentError>
+where
+    Execute: FnMut(CheckoutBatch) -> Execution,
+    Execution: Future<Output = Result<CheckoutHelperResult, PrepareEnvironmentError>>,
+{
+    let mut result = execute(batch.clone()).await?;
+    if result.command_result.exit_code == 0.into() {
+        return Ok(result);
+    }
+    let Some(report) = &mut result.report else {
+        return Ok(result);
+    };
+    let first_report_complete = report.outcomes.len() == batch.repositories.len();
+    let indexes = report
+        .failures()
+        .filter(|failure| failure.failure == Some(CheckoutFailureKind::Clone))
+        .map(|failure| failure.request_index)
+        .collect::<Vec<_>>();
+    if indexes.is_empty() {
+        return Ok(result);
+    }
+    let retry_batch = CheckoutBatch {
+        working_dir: batch.working_dir.clone(),
+        repositories: indexes
+            .iter()
+            .map(|&index| batch.repositories[index].clone())
+            .collect(),
+    };
+    let names = retry_batch
+        .repositories
+        .iter()
+        .map(|request| request.checkout_name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    safe_info!(
+        safe: ("Retrying {} environment clones once: reason=clone_failure", indexes.len()),
+        full: ("Retrying environment clones once: repos={names} reason=clone_failure")
+    );
+    delay.await;
+    let retry = execute(retry_batch).await;
+    let retry_ok = retry
+        .as_ref()
+        .is_ok_and(|retry| retry.command_result.exit_code == 0.into());
+    safe_info!(
+        safe: ("Environment clone retry finished: result_ok={retry_ok}"),
+        full: ("Environment clone retry finished: repos={names} result_ok={retry_ok}")
+    );
+    let retry_report_complete = merge_checkout_retry_report(report, retry?.report, &indexes);
+    annotate_clone_retry_failures(report, batch, &indexes, retry_report_complete);
+    if retry_ok
+        && retry_report_complete
+        && first_report_complete
+        && report.failures().next().is_none()
+    {
+        result.command_result.exit_code = 0.into();
+    }
+    Ok(result)
+}
+
+fn merge_checkout_retry_report(
+    report: &mut CheckoutReport,
+    retry_report: Option<CheckoutReport>,
+    indexes: &[usize],
+) -> bool {
+    let Some(retry_report) = retry_report.filter(|report| report.outcomes.len() == indexes.len())
+    else {
+        return false;
+    };
+    merge_clone_failure_identity(
+        &mut report.identity_diagnostics,
+        retry_report.identity_diagnostics,
+    );
+    report
+        .outcomes
+        .retain(|outcome| !indexes.contains(&outcome.request_index));
+    for mut outcome in retry_report.outcomes {
+        outcome.request_index = indexes[outcome.request_index];
+        report.outcomes.push(outcome);
+    }
+    true
+}
+
+fn merge_clone_failure_identity(
+    current: &mut Option<CloneFailureIdentityDiagnostics>,
+    latest: Option<CloneFailureIdentityDiagnostics>,
+) {
+    let Some(mut latest) = latest else {
+        return;
+    };
+    if let Some(previous) = current.take() {
+        latest.author = latest.author.or(previous.author);
+        for credential in previous.credentials {
+            if let Some(updated) = latest
+                .credentials
+                .iter_mut()
+                .find(|updated| updated.host == credential.host)
+            {
+                if updated.username.is_none() {
+                    updated.username = credential.username;
+                }
+            } else {
+                latest.credentials.push(credential);
+            }
+        }
+    }
+    *current = Some(latest);
+}
+
+fn annotate_clone_retry_failures(
+    report: &mut CheckoutReport,
+    batch: &CheckoutBatch,
+    indexes: &[usize],
+    retry_report_complete: bool,
+) {
+    let reason = if retry_report_complete {
+        "still failed"
+    } else {
+        "failed without a complete checkout report"
+    };
+    for outcome in &mut report.outcomes {
+        if indexes.contains(&outcome.request_index) && outcome.failure.is_some() {
+            outcome.diagnostics = format!(
+                "{}\n{}: clone was retried once and {reason}.",
+                outcome.diagnostics, batch.repositories[outcome.request_index].checkout_name
+            );
+        }
+    }
+}
+
+/// Runs `batch` through the checkout helper, returning its report, or `None` when the helper
+/// produced none. Per-request failures are left in the report. A helper still running at the
+/// deadline is interrupted, so the session is free for the run.
+pub(super) fn checkout_skill_sources(
+    batch: CheckoutBatch,
+    ctx: &mut ModelContext<TerminalDriver>,
+) -> impl Future<Output = Option<CheckoutReport>> + use<> {
+    let spawner = ctx.spawner();
+    // The execution preparation policy covers only the run's own repositories, so skill sources
+    // check out under legacy preparation instead. Credentials are unchanged.
+    let legacy_preparation = true;
+    async move {
+        let checkout = Box::pin(execute_checkout_helper(
+            &batch,
+            false,
+            legacy_preparation,
+            &spawner,
+        ));
+        let deadline = Box::pin(Timer::after(SKILL_SOURCE_CHECKOUT_TIMEOUT));
+        let result = match select(checkout, deadline).await {
+            Either::Left((result, _)) => result,
+            Either::Right((_, checkout)) => {
+                log::warn!("Skill source checkout timed out; interrupting it");
+                let _ = spawner
+                    .spawn(|driver, ctx| driver.send_interrupt_to_pty(ctx))
+                    .await;
+                checkout.await
+            }
+        };
+        match result {
+            Ok(result) => result.report,
+            Err(error) => {
+                log::warn!("Skill source checkout did not run: {error}");
+                None
+            }
+        }
+    }
+}
+
 #[tracing::instrument(skip_all, err, fields(tags.cloud_agent = true))]
 async fn clone_checkout_requests(
     repos: &[RepositoryCloneRequest],
     working_dir: &Path,
     spawner: &ModelSpawner<TerminalDriver>,
+    retry_clone_failures: bool,
 ) -> Result<EnvironmentSnapshot, PrepareEnvironmentError> {
     if repos.is_empty() {
         return Ok(EnvironmentSnapshot::empty());
@@ -1311,7 +1561,45 @@ async fn clone_checkout_requests(
     let CheckoutHelperResult {
         command_result,
         mut report,
-    } = execute_checkout_helper(&batch, false, spawner).await?;
+    } = if retry_clone_failures {
+        checkout_with_clone_retry(
+            &batch,
+            |batch| async move { execute_checkout_helper(&batch, false, false, spawner).await },
+            async {
+                Timer::after(CLONE_RETRY_DELAY).await;
+            },
+        )
+        .await?
+    } else {
+        execute_checkout_helper(&batch, false, false, spawner).await?
+    };
+    if command_result.exit_code != 0.into() {
+        let fallback_output = if report
+            .as_ref()
+            .is_some_and(|report| report.failures().next().is_some())
+        {
+            None
+        } else {
+            fetch_clone_failure_output(&command_result.block_id, spawner).await
+        };
+        return Err(checkout_failure_error(
+            repos,
+            report.take(),
+            fallback_output,
+        ));
+    }
+    let resolved_heads = report
+        .as_ref()
+        .map(|report| reported_resolved_heads(report, &batch))
+        .unwrap_or_default();
+    Ok(environment_snapshot(repos, working_dir, &resolved_heads))
+}
+
+fn checkout_failure_error(
+    repos: &[RepositoryCloneRequest],
+    mut report: Option<CheckoutReport>,
+    fallback_output: Option<String>,
+) -> PrepareEnvironmentError {
     let identity_diagnostics = report
         .as_mut()
         .and_then(|report| report.identity_diagnostics.take())
@@ -1320,57 +1608,50 @@ async fn clone_checkout_requests(
         .as_ref()
         .map(|report| report.failures().collect::<Vec<_>>())
         .filter(|failures| !failures.is_empty());
-    if command_result.exit_code != 0.into() {
-        let failed_requests = match &failures {
-            Some(failures) => failures
-                .iter()
-                .map(|failure| &repos[failure.request_index])
-                .collect(),
-            None => repos.iter().collect::<Vec<_>>(),
-        };
-        let repo_name = failed_requests
+    let failed_requests = match &failures {
+        Some(failures) => failures
             .iter()
-            .map(|request| request.remote.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        if let Some(failures) = &failures
-            && failures
-                .iter()
-                .all(|failure| failure.failure == Some(CheckoutFailureKind::Checkout))
-        {
-            return Err(PrepareEnvironmentError::CheckoutFailed {
-                repo_name,
-                checkout_ref: failed_requests
-                    .iter()
-                    .filter_map(|request| request.checkout.as_ref())
-                    .map(RepositoryHeadRef::value)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                identity_diagnostics,
-            });
-        }
-        let output = match failures {
-            Some(failures) => Some(failure_output::prepare_failure_output(
-                &failures
-                    .iter()
-                    .map(|failure| failure.diagnostics.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                CLONE_FAILURE_OUTPUT_TRUNCATION_MARKER,
-            )),
-            None => fetch_clone_failure_output(&command_result.block_id, spawner).await,
-        };
-        return Err(PrepareEnvironmentError::CloneRepo {
+            .map(|failure| &repos[failure.request_index])
+            .collect(),
+        None => repos.iter().collect::<Vec<_>>(),
+    };
+    let repo_name = failed_requests
+        .iter()
+        .map(|request| request.remote.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(failures) = &failures
+        && failures
+            .iter()
+            .all(|failure| failure.failure == Some(CheckoutFailureKind::Checkout))
+    {
+        return PrepareEnvironmentError::CheckoutFailed {
             repo_name,
-            output,
+            checkout_ref: failed_requests
+                .iter()
+                .filter_map(|request| request.checkout.as_ref())
+                .map(RepositoryHeadRef::value)
+                .collect::<Vec<_>>()
+                .join(", "),
             identity_diagnostics,
-        });
+        };
     }
-    let resolved_heads = report
-        .as_ref()
-        .map(|report| reported_resolved_heads(report, &batch))
-        .unwrap_or_default();
-    Ok(environment_snapshot(repos, working_dir, &resolved_heads))
+    let output = match failures {
+        Some(failures) => Some(failure_output::prepare_failure_output(
+            &failures
+                .iter()
+                .map(|failure| failure.diagnostics.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            CLONE_FAILURE_OUTPUT_TRUNCATION_MARKER,
+        )),
+        None => fallback_output,
+    };
+    PrepareEnvironmentError::CloneRepo {
+        repo_name,
+        output,
+        identity_diagnostics,
+    }
 }
 
 /// Register a cloned source repository with `DetectedRepositories` so that the
